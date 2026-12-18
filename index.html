@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PocketPal Companion</title>
+<style>
+  :root { --bg:#0b0e14; --card:#141a24; --line:#243042; --txt:#e6f6ff; --dim:#8aa0b4; --acc:#8fe9ff; --bad:#ff7a7a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--txt); }
+  main { max-width:520px; margin:0 auto; padding:16px; }
+  h1 { font-size:22px; font-weight:600; margin:6px 0 2px; letter-spacing:.5px; }
+  .sub { color:var(--dim); font-size:13px; margin-bottom:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { font:inherit; border:1px solid var(--line); background:#1b2432; color:var(--txt); border-radius:10px; padding:10px 14px; cursor:pointer; }
+  button:active { transform:scale(.97); }
+  button.main { background:var(--acc); color:#03202a; border-color:var(--acc); font-weight:600; }
+  button.round { width:52px; height:52px; border-radius:50%; font-size:20px; padding:0; }
+  button.rec { background:var(--bad); border-color:var(--bad); color:#2a0505; }
+  button:disabled { opacity:.45; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  input[type=text], input[type=password], select { width:100%; font:inherit; background:#0f141c; color:var(--txt); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  label { font-size:13px; color:var(--dim); display:block; margin:8px 0 4px; }
+  .status { display:inline-flex; align-items:center; gap:8px; font-size:14px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--bad); }
+  .dot.on { background:#5fe39a; }
+  #answer { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:15px; min-height:44px; white-space:pre-wrap; color:var(--acc); }
+  #log { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; color:var(--dim); height:150px; overflow:auto; white-space:pre-wrap; }
+  details summary { cursor:pointer; color:var(--dim); font-size:14px; }
+  .small { font-size:12px; color:var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <h1>PocketPal Companion</h1>
+  <div class="sub">Talk to your pet over Bluetooth. Free AI via Gemini or Groq. Use Chrome on Android.</div>
+
+  <div class="card row" style="justify-content:space-between">
+    <span class="status"><span id="dot" class="dot"></span><span id="state">Not connected</span></span>
+    <button id="connect" class="main">Connect</button>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <button data-cmd="feed">Feed</button>
+      <button data-cmd="play">Play</button>
+      <button data-cmd="find">Find bag</button>
+      <button data-cmd="stats">Stats</button>
+      <button data-cmd="temp">Room</button>
+      <button data-cmd="dist">Distance</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label for="q">Ask PocketPal</label>
+    <div class="row" style="flex-wrap:nowrap">
+      <input id="q" type="text" placeholder="e.g. Give me a quick study tip" autocomplete="off">
+      <button id="mic" class="round" title="Speak">&#127908;</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="ask" class="main">Ask</button>
+      <label class="small" style="margin:0"><input id="speak" type="checkbox" checked> Read answers aloud</label>
+    </div>
+    <div id="answer" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
+    <details>
+      <summary>Settings (free AI keys)</summary>
+      <label for="gkey">Google AI Studio key (free: aistudio.google.com)</label>
+      <input id="gkey" type="password" placeholder="AIza..." autocomplete="off">
+      <label for="gmodel">Gemini model</label>
+      <select id="gmodel"><option value="">(tap "Find models")</option></select>
+      <label for="qkey">Groq key, optional backup (free: console.groq.com)</label>
+      <input id="qkey" type="password" placeholder="gsk_..." autocomplete="off">
+      <label for="qmodel">Groq model</label>
+      <select id="qmodel"><option value="">(tap "Find models")</option></select>
+      <div class="row" style="margin-top:10px">
+        <button id="save">Save</button>
+        <button id="find">Find models</button>
+        <button id="test">Test AI</button>
+      </div>
+      <p class="small">Keys are saved only in this browser on this phone. Never share them or put them in the page code. Free Gemini requests may be used by Google to improve its models, so don't ask private things.</p>
+    </details>
+  </div>
+
+  <div class="card"><div id="log"></div></div>
+</main>
+
+<script>
+const SERVICE = 0xFFE0, CHAR = 0xFFE1;
+let ch = null, dev = null, busy = false;
+const $ = id => document.getElementById(id);
+const log = t => { const l = $('log'); l.textContent += t + '\n'; l.scrollTop = l.scrollHeight; };
+
+function setConnected(on, name) {
+  $('dot').classList.toggle('on', on);
+  $('state').textContent = on ? 'Connected: ' + name : 'Not connected';
+  $('connect').textContent = on ? 'Disconnect' : 'Connect';
+}
+
+/* ---------- Bluetooth ---------- */
+async function connect() {
+  if (dev && dev.gatt.connected) { dev.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) { log('This browser has no Web Bluetooth. Use Chrome on Android.'); return; }
+  try {
+    dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SERVICE] });
+    dev.addEventListener('gattserverdisconnected', () => { setConnected(false); ch = null; log('Disconnected'); });
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    ch = await svc.getCharacteristic(CHAR);
+    await ch.startNotifications();
+    let rx = '';
+    ch.addEventListener('characteristicvaluechanged', e => {
+      rx += new TextDecoder().decode(e.target.value);
+      let i; while ((i = rx.indexOf('\n')) >= 0) { const line = rx.slice(0, i).trim(); rx = rx.slice(i + 1); if (line) log('Pet: ' + line); }
+    });
+    setConnected(true, dev.name || 'PocketPal');
+    log('Connected to ' + (dev.name || 'device'));
+  } catch (err) { log('Connect failed: ' + err.message); }
+}
+
+/* BLE packets carry max 20 bytes, so long text goes out in pieces */
+async function send(text) {
+  if (!ch) { log('Not connected'); return; }
+  const data = new TextEncoder().encode(text + '\n');
+  for (let i = 0; i < data.length; i += 20) {
+    const part = data.slice(i, i + 20);
+    if (ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(part); else await ch.writeValue(part);
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+
+/* ---------- AI (free providers) ---------- */
+const MOODS = ['happy','sad','angry','love','startled','suspicious','wink','dizzy','sleepy','hot','cold'];
+const SYSTEM = `You are PocketPal, a tiny pixel pet with big expressive eyes that lives on a keychain.
+You answer in a friendly, playful voice, like a clever little companion.
+Rules:
+- Reply with ONE mood word from this list, then a "|" character, then your answer.
+  Moods: ${MOODS.join(', ')}
+- Pick the mood that fits your feeling about the question.
+- The answer must be at most 100 characters, plain ASCII only, no emoji, no markdown.
+Example: happy|Drink water and take a 5 minute break. Your brain will thank you!`;
+const history = [];                 /* last few exchanges, so it remembers the chat */
+const st = k => localStorage.getItem(k) || '';
+
+function ascii(s) {
+  return s.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/[\u2013\u2014]/g, '-')
+          .replace(/\s+/g, ' ').replace(/[^\x20-\x7E]/g, '').trim();
+}
+
+async function askGemini(q) {
+  const key = st('pp_gkey'), model = st('pp_gmodel');
+  if (!key || !model) throw new Error('Gemini key/model not set');
+  const contents = history.flatMap(h => [
+    { role: 'user', parts: [{ text: h.q }] }, { role: 'model', parts: [{ text: h.a }] }]);
+  contents.push({ role: 'user', parts: [{ text: q }] });
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/${model}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM }] }, contents,
+                           generationConfig: { maxOutputTokens: 800, temperature: 0.9 } })
+  });
+  const d = await res.json();
+  if (!res.ok) throw new Error('Gemini: ' + (d.error ? d.error.message : res.status));
+  const parts = (d.candidates && d.candidates[0].content && d.candidates[0].content.parts) || [];
+  const text = parts.filter(p => !p.thought).map(p => p.text || '').join(' ');
+  if (!text) throw new Error('Gemini: empty answer');
+  return text;
+}
+
+async function askGroq(q) {
+  const key = st('pp_qkey'), model = st('pp_qmodel');
+  if (!key || !model) throw new Error('Groq key/model not set');
+  const messages = [{ role: 'system', content: SYSTEM }];
+  history.forEach(h => messages.push({ role: 'user', content: h.q }, { role: 'assistant', content: h.a }));
+  messages.push({ role: 'user', content: q });
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + key },
+    body: JSON.stringify({ model, messages, max_tokens: 400, temperature: 0.9 })
+  });
+  const d = await res.json();
+  if (!res.ok) throw new Error('Groq: ' + (d.error ? d.error.message : res.status));
+  return d.choices[0].message.content || '';
+}
+
+/* try Gemini first; if it fails (limit reached, no key...), fall back to Groq */
+async function askAI(q) {
+  const errors = [];
+  for (const fn of [askGemini, askGroq]) {
+    try { return await fn(q); } catch (e) { errors.push(e.message); }
+  }
+  throw new Error(errors.join(' / '));
+}
+
+function parse(raw) {
+  raw = ascii(raw).replace(/<think>.*?<\/think>/g, '');
+  let mood = 'happy', text = raw;
+  const bar = raw.indexOf('|');
+  if (bar > 0 && bar < 14) {
+    const m = raw.slice(0, bar).trim().toLowerCase();
+    if (MOODS.includes(m)) mood = m;
+    text = raw.slice(bar + 1).trim();
+  }
+  return { mood, text: text.slice(0, 115) };
+}
+
+async function ask() {
+  const q = $('q').value.trim();
+  if (!q || busy) return;
+  busy = true; $('ask').disabled = true;
+  $('answer').textContent = 'Thinking...';
+  await send('think');                                   /* pet makes its thinking face */
+  try {
+    const { mood, text } = parse(await askAI(q));
+    history.push({ q, a: mood + '|' + text }); if (history.length > 4) history.shift();
+    $('answer').textContent = text + '   (' + mood + ')';
+    await send('ans:' + mood + '|' + text);              /* pet shows answer, then the mood */
+    if ($('speak').checked && 'speechSynthesis' in window) speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    $('q').value = '';
+  } catch (err) {
+    $('answer').textContent = '';
+    log('AI error: ' + err.message);
+    await send('ans:sad|Oops, I could not reach my brain. Try again?');
+  }
+  busy = false; $('ask').disabled = false;
+}
+
+/* list the models each key can use, and pick a sensible default */
+async function findModels() {
+  const gk = $('gkey').value.trim(), qk = $('qkey').value.trim();
+  if (gk) try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': gk } });
+    const d = await r.json(); if (!r.ok) throw new Error(d.error ? d.error.message : r.status);
+    const list = d.models.filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+                         .map(m => m.name).filter(n => !/image|tts|audio|live|embed|vision/i.test(n));
+    fill('gmodel', list, n => /flash/i.test(n) && !/preview|exp/i.test(n) ? (/lite/i.test(n) ? 2 : 3) : (/flash/i.test(n) ? 1 : 0));
+    log('Gemini: found ' + list.length + ' models');
+  } catch (e) { log('Gemini models: ' + e.message); }
+  if (qk) try {
+    const r = await fetch('https://api.groq.com/openai/v1/models', { headers: { authorization: 'Bearer ' + qk } });
+    const d = await r.json(); if (!r.ok) throw new Error(d.error ? d.error.message : r.status);
+    const list = d.data.map(m => m.id).filter(n => !/whisper|tts|guard|playai/i.test(n));
+    fill('qmodel', list, n => /llama/i.test(n) ? (/70b|scout|maverick/i.test(n) ? 3 : 2) : (/gpt-oss|qwen/i.test(n) ? 1 : 0));
+    log('Groq: found ' + list.length + ' models');
+  } catch (e) { log('Groq models: ' + e.message); }
+}
+function fill(id, list, score) {
+  const sel = $(id); sel.innerHTML = '';
+  const sorted = [...list].sort((a, b) => score(b) - score(a));
+  sorted.forEach(n => { const o = document.createElement('option'); o.value = n; o.textContent = n.replace('models/', ''); sel.appendChild(o); });
+}
+
+/* ---------- voice input ---------- */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+$('mic').onclick = () => {
+  if (!SR) { log('Voice input not supported in this browser.'); return; }
+  if (rec) { rec.stop(); return; }
+  rec = new SR(); rec.lang = 'en-US'; rec.interimResults = false;
+  $('mic').classList.add('rec');
+  rec.onresult = e => { $('q').value = e.results[0][0].transcript; ask(); };
+  rec.onerror = e => log('Mic: ' + e.error);
+  rec.onend = () => { $('mic').classList.remove('rec'); rec = null; };
+  rec.start();
+};
+
+/* ---------- wiring ---------- */
+$('connect').onclick = connect;
+$('ask').onclick = ask;
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') ask(); });
+document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
+$('gkey').value = st('pp_gkey'); $('qkey').value = st('pp_qkey');
+for (const [id, k] of [['gmodel', 'pp_gmodel'], ['qmodel', 'pp_qmodel']]) {
+  const v = st(k); if (v) { $(id).innerHTML = `<option value="${v}">${v.replace('models/', '')}</option>`; }
+}
+$('save').onclick = () => {
+  localStorage.setItem('pp_gkey', $('gkey').value.trim()); localStorage.setItem('pp_qkey', $('qkey').value.trim());
+  localStorage.setItem('pp_gmodel', $('gmodel').value); localStorage.setItem('pp_qmodel', $('qmodel').value);
+  log('Settings saved on this phone.');
+};
+$('find').onclick = findModels;
+$('test').onclick = async () => {
+  $('save').onclick();
+  try { log('AI test: ' + parse(await askAI('Say hi in five words.')).text); } catch (e) { log('AI test failed: ' + e.message); }
+};
+</script>
+</body>
+</html>
