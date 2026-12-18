@@ -20,7 +20,7 @@
   button.rec { background:var(--bad); border-color:var(--bad); color:#2a0505; }
   button:disabled { opacity:.45; }
   .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
-  input[type=text], input[type=password] { width:100%; font:inherit; background:#0f141c; color:var(--txt); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  input[type=text], input[type=password], select { width:100%; font:inherit; background:#0f141c; color:var(--txt); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
   label { font-size:13px; color:var(--dim); display:block; margin:8px 0 4px; }
   .status { display:inline-flex; align-items:center; gap:8px; font-size:14px; }
   .dot { width:10px; height:10px; border-radius:50%; background:var(--bad); }
@@ -34,7 +34,7 @@
 <body>
 <main>
   <h1>PocketPal Companion</h1>
-  <div class="sub">Talk to your pet over Bluetooth. Works in Chrome on Android.</div>
+  <div class="sub">Talk to your pet over Bluetooth. Free AI via Gemini or Groq. Use Chrome on Android.</div>
 
   <div class="card row" style="justify-content:space-between">
     <span class="status"><span id="dot" class="dot"></span><span id="state">Not connected</span></span>
@@ -67,13 +67,21 @@
 
   <div class="card">
     <details>
-      <summary>Settings (AI key)</summary>
-      <label for="key">Anthropic API key (stays only on this phone)</label>
-      <input id="key" type="password" placeholder="sk-ant-..." autocomplete="off">
-      <label for="model">Model</label>
-      <input id="model" type="text" value="claude-haiku-5-5">
-      <div class="row" style="margin-top:8px"><button id="save">Save settings</button></div>
-      <p class="small">Never put your key in the page code or share a screenshot of it. It is saved in this browser only.</p>
+      <summary>Settings (free AI keys)</summary>
+      <label for="gkey">Google AI Studio key (free: aistudio.google.com)</label>
+      <input id="gkey" type="password" placeholder="AIza..." autocomplete="off">
+      <label for="gmodel">Gemini model</label>
+      <select id="gmodel"><option value="">(tap "Find models")</option></select>
+      <label for="qkey">Groq key, optional backup (free: console.groq.com)</label>
+      <input id="qkey" type="password" placeholder="gsk_..." autocomplete="off">
+      <label for="qmodel">Groq model</label>
+      <select id="qmodel"><option value="">(tap "Find models")</option></select>
+      <div class="row" style="margin-top:10px">
+        <button id="save">Save</button>
+        <button id="find">Find models</button>
+        <button id="test">Test AI</button>
+      </div>
+      <p class="small">Keys are saved only in this browser on this phone. Never share them or put them in the page code. Free Gemini requests may be used by Google to improve its models, so don't ask private things.</p>
     </details>
   </div>
 
@@ -124,61 +132,125 @@ async function send(text) {
   }
 }
 
-/* ---------- AI ---------- */
+/* ---------- AI (free providers) ---------- */
 const MOODS = ['happy','sad','angry','love','startled','suspicious','wink','dizzy','sleepy','hot','cold'];
 const SYSTEM = `You are PocketPal, a tiny pixel pet with big expressive eyes that lives on a keychain.
-You answer in a friendly, playful voice.
+You answer in a friendly, playful voice, like a clever little companion.
 Rules:
 - Reply with ONE mood word from this list, then a "|" character, then your answer.
   Moods: ${MOODS.join(', ')}
-- The answer must be at most 90 characters, plain ASCII only, no emoji, no markdown.
+- Pick the mood that fits your feeling about the question.
+- The answer must be at most 100 characters, plain ASCII only, no emoji, no markdown.
 Example: happy|Drink water and take a 5 minute break. Your brain will thank you!`;
+const history = [];                 /* last few exchanges, so it remembers the chat */
+const st = k => localStorage.getItem(k) || '';
 
 function ascii(s) {
   return s.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/[\u2013\u2014]/g, '-')
-          .replace(/[^\x20-\x7E]/g, '').trim();
+          .replace(/\s+/g, ' ').replace(/[^\x20-\x7E]/g, '').trim();
+}
+
+async function askGemini(q) {
+  const key = st('pp_gkey'), model = st('pp_gmodel');
+  if (!key || !model) throw new Error('Gemini key/model not set');
+  const contents = history.flatMap(h => [
+    { role: 'user', parts: [{ text: h.q }] }, { role: 'model', parts: [{ text: h.a }] }]);
+  contents.push({ role: 'user', parts: [{ text: q }] });
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/${model}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM }] }, contents,
+                           generationConfig: { maxOutputTokens: 800, temperature: 0.9 } })
+  });
+  const d = await res.json();
+  if (!res.ok) throw new Error('Gemini: ' + (d.error ? d.error.message : res.status));
+  const parts = (d.candidates && d.candidates[0].content && d.candidates[0].content.parts) || [];
+  const text = parts.filter(p => !p.thought).map(p => p.text || '').join(' ');
+  if (!text) throw new Error('Gemini: empty answer');
+  return text;
+}
+
+async function askGroq(q) {
+  const key = st('pp_qkey'), model = st('pp_qmodel');
+  if (!key || !model) throw new Error('Groq key/model not set');
+  const messages = [{ role: 'system', content: SYSTEM }];
+  history.forEach(h => messages.push({ role: 'user', content: h.q }, { role: 'assistant', content: h.a }));
+  messages.push({ role: 'user', content: q });
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + key },
+    body: JSON.stringify({ model, messages, max_tokens: 400, temperature: 0.9 })
+  });
+  const d = await res.json();
+  if (!res.ok) throw new Error('Groq: ' + (d.error ? d.error.message : res.status));
+  return d.choices[0].message.content || '';
+}
+
+/* try Gemini first; if it fails (limit reached, no key...), fall back to Groq */
+async function askAI(q) {
+  const errors = [];
+  for (const fn of [askGemini, askGroq]) {
+    try { return await fn(q); } catch (e) { errors.push(e.message); }
+  }
+  throw new Error(errors.join(' / '));
+}
+
+function parse(raw) {
+  raw = ascii(raw).replace(/<think>.*?<\/think>/g, '');
+  let mood = 'happy', text = raw;
+  const bar = raw.indexOf('|');
+  if (bar > 0 && bar < 14) {
+    const m = raw.slice(0, bar).trim().toLowerCase();
+    if (MOODS.includes(m)) mood = m;
+    text = raw.slice(bar + 1).trim();
+  }
+  return { mood, text: text.slice(0, 115) };
 }
 
 async function ask() {
   const q = $('q').value.trim();
-  const key = localStorage.getItem('pp_key');
-  if (!q) return;
-  if (!key) { log('Add your API key in Settings first.'); return; }
-  if (busy) return; busy = true; $('ask').disabled = true;
+  if (!q || busy) return;
+  busy = true; $('ask').disabled = true;
   $('answer').textContent = 'Thinking...';
-  await send('think');
+  await send('think');                                   /* pet makes its thinking face */
   try {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json',
-        'anthropic-dangerous-direct-browser-access': 'true'
-      },
-      body: JSON.stringify({
-        model: localStorage.getItem('pp_model') || 'claude-haiku-5-5',
-        max_tokens: 120,
-        system: SYSTEM,
-        messages: [{ role: 'user', content: q }]
-      })
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error ? data.error.message : res.status);
-    let raw = ascii(data.content.map(b => b.text || '').join(' '));
-    let mood = 'happy', text = raw;
-    const bar = raw.indexOf('|');
-    if (bar > 0 && bar < 12) { const m = raw.slice(0, bar).trim().toLowerCase(); if (MOODS.includes(m)) mood = m; text = raw.slice(bar + 1).trim(); }
-    text = text.slice(0, 110);
+    const { mood, text } = parse(await askAI(q));
+    history.push({ q, a: mood + '|' + text }); if (history.length > 4) history.shift();
     $('answer').textContent = text + '   (' + mood + ')';
-    await send('ans:' + mood + '|' + text);
+    await send('ans:' + mood + '|' + text);              /* pet shows answer, then the mood */
     if ($('speak').checked && 'speechSynthesis' in window) speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    $('q').value = '';
   } catch (err) {
     $('answer').textContent = '';
     log('AI error: ' + err.message);
     await send('ans:sad|Oops, I could not reach my brain. Try again?');
   }
   busy = false; $('ask').disabled = false;
+}
+
+/* list the models each key can use, and pick a sensible default */
+async function findModels() {
+  const gk = $('gkey').value.trim(), qk = $('qkey').value.trim();
+  if (gk) try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': gk } });
+    const d = await r.json(); if (!r.ok) throw new Error(d.error ? d.error.message : r.status);
+    const list = d.models.filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+                         .map(m => m.name).filter(n => !/image|tts|audio|live|embed|vision/i.test(n));
+    fill('gmodel', list, n => /flash/i.test(n) && !/preview|exp/i.test(n) ? (/lite/i.test(n) ? 2 : 3) : (/flash/i.test(n) ? 1 : 0));
+    log('Gemini: found ' + list.length + ' models');
+  } catch (e) { log('Gemini models: ' + e.message); }
+  if (qk) try {
+    const r = await fetch('https://api.groq.com/openai/v1/models', { headers: { authorization: 'Bearer ' + qk } });
+    const d = await r.json(); if (!r.ok) throw new Error(d.error ? d.error.message : r.status);
+    const list = d.data.map(m => m.id).filter(n => !/whisper|tts|guard|playai/i.test(n));
+    fill('qmodel', list, n => /llama/i.test(n) ? (/70b|scout|maverick/i.test(n) ? 3 : 2) : (/gpt-oss|qwen/i.test(n) ? 1 : 0));
+    log('Groq: found ' + list.length + ' models');
+  } catch (e) { log('Groq models: ' + e.message); }
+}
+function fill(id, list, score) {
+  const sel = $(id); sel.innerHTML = '';
+  const sorted = [...list].sort((a, b) => score(b) - score(a));
+  sorted.forEach(n => { const o = document.createElement('option'); o.value = n; o.textContent = n.replace('models/', ''); sel.appendChild(o); });
 }
 
 /* ---------- voice input ---------- */
@@ -200,9 +272,20 @@ $('connect').onclick = connect;
 $('ask').onclick = ask;
 $('q').addEventListener('keydown', e => { if (e.key === 'Enter') ask(); });
 document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
-$('key').value = localStorage.getItem('pp_key') || '';
-$('model').value = localStorage.getItem('pp_model') || 'claude-haiku-5-5';
-$('save').onclick = () => { localStorage.setItem('pp_key', $('key').value.trim()); localStorage.setItem('pp_model', $('model').value.trim()); log('Settings saved on this phone.'); };
+$('gkey').value = st('pp_gkey'); $('qkey').value = st('pp_qkey');
+for (const [id, k] of [['gmodel', 'pp_gmodel'], ['qmodel', 'pp_qmodel']]) {
+  const v = st(k); if (v) { $(id).innerHTML = `<option value="${v}">${v.replace('models/', '')}</option>`; }
+}
+$('save').onclick = () => {
+  localStorage.setItem('pp_gkey', $('gkey').value.trim()); localStorage.setItem('pp_qkey', $('qkey').value.trim());
+  localStorage.setItem('pp_gmodel', $('gmodel').value); localStorage.setItem('pp_qmodel', $('qmodel').value);
+  log('Settings saved on this phone.');
+};
+$('find').onclick = findModels;
+$('test').onclick = async () => {
+  $('save').onclick();
+  try { log('AI test: ' + parse(await askAI('Say hi in five words.')).text); } catch (e) { log('AI test failed: ' + e.message); }
+};
 </script>
 </body>
 </html>
