@@ -25,6 +25,7 @@
   .status { display:inline-flex; align-items:center; gap:8px; font-size:14px; }
   .dot { width:10px; height:10px; border-radius:50%; background:var(--bad); }
   .dot.on { background:#5fe39a; }
+  #answer.err { color:var(--bad); }
   #answer { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:15px; min-height:44px; white-space:pre-wrap; color:var(--acc); }
   #log { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; color:var(--dim); height:150px; overflow:auto; white-space:pre-wrap; }
   details summary { cursor:pointer; color:var(--dim); font-size:14px; }
@@ -81,6 +82,7 @@
         <button id="find">Find models</button>
         <button id="test">Test AI</button>
       </div>
+      <div id="saved" class="small" style="margin-top:10px;white-space:pre-line"></div>
       <p class="small">Keys are saved only in this browser on this phone. Never share them or put them in the page code. Free Gemini requests may be used by Google to improve its models, so don't ask private things.</p>
     </details>
   </div>
@@ -151,8 +153,11 @@ function ascii(s) {
 }
 
 async function askGemini(q) {
-  const key = st('pp_gkey'), model = st('pp_gmodel');
-  if (!key || !model) throw new Error('Gemini key/model not set');
+  const key = st('pp_gkey');
+  if (!key) throw new Error('no Gemini key saved');
+  if (!st('pp_gmodel')) await findModels(true);
+  const model = st('pp_gmodel');
+  if (!model) throw new Error('could not find a Gemini model for this key');
   const contents = history.flatMap(h => [
     { role: 'user', parts: [{ text: h.q }] }, { role: 'model', parts: [{ text: h.a }] }]);
   contents.push({ role: 'user', parts: [{ text: q }] });
@@ -171,8 +176,11 @@ async function askGemini(q) {
 }
 
 async function askGroq(q) {
-  const key = st('pp_qkey'), model = st('pp_qmodel');
-  if (!key || !model) throw new Error('Groq key/model not set');
+  const key = st('pp_qkey');
+  if (!key) throw new Error('no Groq key saved');
+  if (!st('pp_qmodel')) await findModels(true);
+  const model = st('pp_qmodel');
+  if (!model) throw new Error('could not find a Groq model for this key');
   const messages = [{ role: 'system', content: SYSTEM }];
   history.forEach(h => messages.push({ role: 'user', content: h.q }, { role: 'assistant', content: h.a }));
   messages.push({ role: 'user', content: q });
@@ -211,7 +219,7 @@ async function ask() {
   const q = $('q').value.trim();
   if (!q || busy) return;
   busy = true; $('ask').disabled = true;
-  $('answer').textContent = 'Thinking...';
+  $('answer').textContent = 'Thinking...'; $('answer').classList.remove('err');
   await send('think');                                   /* pet makes its thinking face */
   try {
     const { mood, text } = parse(await askAI(q));
@@ -221,7 +229,8 @@ async function ask() {
     if ($('speak').checked && 'speechSynthesis' in window) speechSynthesis.speak(new SpeechSynthesisUtterance(text));
     $('q').value = '';
   } catch (err) {
-    $('answer').textContent = '';
+    $('answer').textContent = 'AI error: ' + err.message;
+    $('answer').classList.add('err');
     log('AI error: ' + err.message);
     await send('ans:sad|Oops, I could not reach my brain. Try again?');
   }
@@ -229,22 +238,26 @@ async function ask() {
 }
 
 /* list the models each key can use, and pick a sensible default */
-async function findModels() {
-  const gk = $('gkey').value.trim(), qk = $('qkey').value.trim();
+async function findModels(quiet) {
+  const gk = $('gkey').value.trim() || st('pp_gkey'), qk = $('qkey').value.trim() || st('pp_qkey');
+  if (!gk && !qk) { log('Paste a key first.'); return; }
   if (gk) try {
     const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': gk } });
     const d = await r.json(); if (!r.ok) throw new Error(d.error ? d.error.message : r.status);
     const list = d.models.filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
                          .map(m => m.name).filter(n => !/image|tts|audio|live|embed|vision/i.test(n));
     fill('gmodel', list, n => /flash/i.test(n) && !/preview|exp/i.test(n) ? (/lite/i.test(n) ? 2 : 3) : (/flash/i.test(n) ? 1 : 0));
-    log('Gemini: found ' + list.length + ' models');
+    localStorage.setItem('pp_gmodel', $('gmodel').value);
+    if (!quiet) log('Gemini: found ' + list.length + ' models, using ' + $('gmodel').value.replace('models/', ''));
   } catch (e) { log('Gemini models: ' + e.message); }
+  showSaved();
   if (qk) try {
     const r = await fetch('https://api.groq.com/openai/v1/models', { headers: { authorization: 'Bearer ' + qk } });
     const d = await r.json(); if (!r.ok) throw new Error(d.error ? d.error.message : r.status);
     const list = d.data.map(m => m.id).filter(n => !/whisper|tts|guard|playai/i.test(n));
     fill('qmodel', list, n => /llama/i.test(n) ? (/70b|scout|maverick/i.test(n) ? 3 : 2) : (/gpt-oss|qwen/i.test(n) ? 1 : 0));
-    log('Groq: found ' + list.length + ' models');
+    localStorage.setItem('pp_qmodel', $('qmodel').value);
+    if (!quiet) log('Groq: found ' + list.length + ' models, using ' + $('qmodel').value);
   } catch (e) { log('Groq models: ' + e.message); }
 }
 function fill(id, list, score) {
@@ -276,14 +289,27 @@ $('gkey').value = st('pp_gkey'); $('qkey').value = st('pp_qkey');
 for (const [id, k] of [['gmodel', 'pp_gmodel'], ['qmodel', 'pp_qmodel']]) {
   const v = st(k); if (v) { $(id).innerHTML = `<option value="${v}">${v.replace('models/', '')}</option>`; }
 }
-$('save').onclick = () => {
+function mask(k) { return k ? k.slice(0, 4) + '...' + k.slice(-4) + ' (' + k.length + ' chars)' : 'none'; }
+function showSaved() {
+  $('saved').textContent =
+    'Saved on this phone:\n' +
+    'Gemini key: ' + mask(st('pp_gkey')) + '\nGemini model: ' + (st('pp_gmodel').replace('models/', '') || 'none yet') + '\n' +
+    'Groq key: ' + mask(st('pp_qkey')) + '\nGroq model: ' + (st('pp_qmodel') || 'none yet');
+}
+$('save').onclick = async () => {
   localStorage.setItem('pp_gkey', $('gkey').value.trim()); localStorage.setItem('pp_qkey', $('qkey').value.trim());
-  localStorage.setItem('pp_gmodel', $('gmodel').value); localStorage.setItem('pp_qmodel', $('qmodel').value);
-  log('Settings saved on this phone.');
+  if ($('gmodel').value) localStorage.setItem('pp_gmodel', $('gmodel').value);
+  if ($('qmodel').value) localStorage.setItem('pp_qmodel', $('qmodel').value);
+  log('Keys saved on this phone.');
+  showSaved();
+  if ((st('pp_gkey') && !st('pp_gmodel')) || (st('pp_qkey') && !st('pp_qmodel'))) await findModels();
 };
+$('gmodel').onchange = () => { localStorage.setItem('pp_gmodel', $('gmodel').value); showSaved(); };
+$('qmodel').onchange = () => { localStorage.setItem('pp_qmodel', $('qmodel').value); showSaved(); };
+showSaved();
 $('find').onclick = findModels;
 $('test').onclick = async () => {
-  $('save').onclick();
+  await $('save').onclick();
   try { log('AI test: ' + parse(await askAI('Say hi in five words.')).text); } catch (e) { log('AI test failed: ' + e.message); }
 };
 </script>
